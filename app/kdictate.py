@@ -37,12 +37,12 @@ import traceback
 import re
 import uuid
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from vr_target import VrTargetRouter
 
 APP_NAME = "KDictate"
-REPAIR_REVISION = "2026-11-08-audio-history-and-bounded-routing"
+REPAIR_REVISION = "2026-11-28-audio-restore-and-dictation"
 APP_ID = "dev.kdictate.Cosmic"
 APP_DIR = Path(os.environ.get("KDICTATE_APPDIR", Path.home() / ".local/share/kdictate-cosmic")).expanduser()
 LOG_FILE = APP_DIR / "kdictate.log"
@@ -191,7 +191,7 @@ def theme_palette() -> dict:
     }
 
 
-def atomic_json_write(path: Path, value: dict) -> None:
+def atomic_json_write(path: Path, value: dict, *, sync_directory: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
@@ -200,6 +200,12 @@ def atomic_json_write(path: Path, value: dict) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        if sync_directory:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
@@ -239,20 +245,24 @@ def _pactl(args: list[str], timeout: float = 3.0) -> subprocess.CompletedProcess
         return None
 
 
+def _pactl_server_defaults() -> dict[str, str]:
+    """Read both selected endpoints from the same server-info reply."""
+    proc = _pactl(["info"], timeout=3.0)
+    if proc is None or proc.returncode != 0:
+        return {}
+    names = {}
+    for raw in proc.stdout.splitlines():
+        key, _, value = raw.partition(":")
+        if key in {"Default Source", "Default Sink"}:
+            names[key.split()[1].lower()] = value.strip()
+    return names
+
+
 def _pactl_default(kind: str) -> str:
     direct = _pactl([f"get-default-{kind}"], timeout=1.0)
     if direct is not None and direct.returncode == 0:
         return direct.stdout.strip()
-    proc = _pactl(["info"], timeout=3.0)
-    if proc is None or proc.returncode != 0:
-        return ""
-
-    wanted = "Default Source:" if kind == "source" else "Default Sink:"
-    for raw in proc.stdout.splitlines():
-        if raw.startswith(wanted):
-            return raw.split(":", 1)[1].strip()
-
-    return ""
+    return _pactl_server_defaults().get(kind, "")
 
 
 def _pactl_list(kind: str) -> list[dict]:
@@ -416,15 +426,16 @@ def _restore_audio_default(kind: str, target: str) -> bool:
     )
     return False
 
-def _set_default_audio(kind: str, name: str) -> None:
+def _set_default_audio(kind: str, name: str) -> bool:
     if not name:
-        return
+        return False
 
     cmd = "set-default-source" if kind == "source" else "set-default-sink"
     proc = _pactl([cmd, name], timeout=3.0)
 
     if proc is not None and proc.returncode != 0:
         log(f"pactl {cmd} {name!r} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc is not None and proc.returncode == 0
 
 
 def easyeffects_vr_pause_enabled() -> bool:
@@ -1018,22 +1029,34 @@ def _audio_identity(node: dict | None) -> dict:
     props = node.get("properties", {})
     return {"name": node.get("name", ""), "properties": {
         key: str(props[key]) for key in ("device.serial", "device.bus_path",
-            "device.name", "device.profile.name", "node.name", "alsa.card_name")
-        if props.get(key)}}
+            "device.name", "device.profile.name", "node.name", "alsa.card_name",
+            "alsa.device", "card.profile.device")
+        if props.get(key) not in (None, "")}}
 
 
-def _resolve_audio_identity(identity: dict, nodes: list[dict]) -> str:
+def _resolve_audio_identity(identity: dict, nodes: list[dict], *, require_endpoint: bool = False) -> str:
+    saved = identity.get("properties", {})
     exact = _node_by_name(nodes, str(identity.get("name", "")))
     if exact and not _is_wivrn_node(exact):
-        return str(exact["name"])
-    saved = identity.get("properties", {})
+        serial = exact.get("properties", {}).get("device.serial")
+        conflicting_serial = serial and saved.get("device.serial") and str(serial) != saved["device.serial"]
+        if not require_endpoint or not conflicting_serial:
+            return str(exact["name"])
     strong = {k: v for k, v in saved.items() if k in {"device.serial", "device.bus_path", "device.name"}}
     if not strong:
         return ""
+    if require_endpoint:
+        # A sound card can expose several outputs with the same serial. A
+        # renamed endpoint needs a matching profile or PCM on that card.
+        endpoint = {k: saved[k] for k in ("device.profile.name", "alsa.device", "card.profile.device")
+                    if k in saved}
+        if not endpoint:
+            return ""
+        strong.update(endpoint)
+    elif saved.get("device.profile.name"):
+        strong["device.profile.name"] = saved["device.profile.name"]
     matches = [n for n in nodes if not _is_wivrn_node(n) and all(
-        str(n.get("properties", {}).get(k, "")) == v for k, v in strong.items()) and
-        (not saved.get("device.profile.name") or
-         n.get("properties", {}).get("device.profile.name") == saved["device.profile.name"])]
+        str(n.get("properties", {}).get(k, "")) == v for k, v in strong.items())]
     return str(matches[0]["name"]) if len(matches) == 1 else ""
 
 
@@ -1100,7 +1123,6 @@ class AudioCoordinator:
     ROUTE_SECONDS = 15.0
     ROUTE_ATTEMPTS = 3
     RETRY_SECONDS = 2.0
-    HISTORY_LIMIT = 12
 
     def __init__(self) -> None:
         self.path = APP_DIR / "audio-state.json"
@@ -1119,13 +1141,19 @@ class AudioCoordinator:
                 self.data.update(saved)
         except (OSError, ValueError, AttributeError):
             pass
-        history = self.data.setdefault("desktop_history", {})
-        for kind in ("source", "sink"):
-            if kind not in history:
-                previous = self.data["desktop"].get(kind) or self.data["original"].get(kind)
-                history[kind] = [previous] if previous else []
-        # Legacy journals are recovered through one bounded transition below.
-        # Completed/expired route records survive daemon and machine restarts.
+        # A new boot has a new audio server. Keep what we owe the desktop,
+        # but never resume a previous boot's headset state or routing commands.
+        try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            boot_id = ""
+        if boot_id and boot_id != self.data.get("boot_id"):
+            if self.data["in_vr"]:
+                self.data["original"] = {**self.data["desktop"], **self.data["original"]}
+            if "entry_defaults" in self.data:
+                self.data["original"] = self.data.pop("entry_defaults")
+            self.data.update(boot_id=boot_id, in_vr=False)
+            self.data.pop("routing", None)
         self.data["overridden"] = []
         self.machine = HeadsetDebouncer(stable=bool(self.data["in_vr"]))
         self.last_saved = ""
@@ -1149,7 +1177,7 @@ class AudioCoordinator:
         if encoded == self.last_saved:
             return True
         try:
-            atomic_json_write(self.path, self.data)
+            atomic_json_write(self.path, self.data, sync_directory=True)
             self.last_saved = encoded
             return True
         except OSError as exc:
@@ -1175,25 +1203,30 @@ class AudioCoordinator:
         now = time.time()
         return {"started_at": now, "expires_at": now + self.ROUTE_SECONDS}
 
-    def _remember_desktop(self, kind: str, node: dict) -> None:
+    def _remember_desktop(self, kind: str, node: dict | None) -> dict:
         if not node or _is_wivrn_node(node):
-            return
+            return {}
         identity = _audio_identity(node)
-        history = self.data["desktop_history"][kind]
-        self.data["desktop_history"][kind] = ([identity] + [old for old in history
-            if old.get("name") != identity["name"]])[:self.HISTORY_LIMIT]
         self.data["desktop"][kind] = identity
         VR_AUDIO_STATE[f"last_desktop_{kind}"] = identity["name"]
+        return identity
 
-    def _desktop_target(self, kind: str, original: dict, nodes: list[dict]) -> str:
-        # Prefer the pre-VR device, then actual desktop history in recency order.
-        # A disconnected Bluetooth headset is skipped without inventing a
-        # preference from the order in which the audio server lists devices.
-        for identity in [original, *self.data["desktop_history"][kind]]:
-            target = _resolve_audio_identity(identity, nodes)
-            if target:
-                return target
-        return ""
+    def _snapshot_desktop(self) -> dict:
+        # Read both defaults before either routing command or the EasyEffects
+        # pause can change the other one. If WiVRn is already the default,
+        # the last observed desktop selection is the only pre-VR evidence.
+        snapshot = {**self.data["desktop"], **self.data["original"]}
+        routes = self.data.get("routing", {}).get("defaults", {})
+        names = _pactl_server_defaults()
+        for kind in ("source", "sink"):
+            if kind in self.data["original"] and routes.get(kind, {}).get("result") != "released":
+                continue  # a reconnect interrupted restoration
+            nodes = _pactl_nodes(kind + "s")
+            selected = _node_by_name(nodes, names.get(kind) or _pactl_default(kind))
+            identity = self._remember_desktop(kind, selected)
+            if identity:
+                snapshot[kind] = identity
+        return snapshot
 
     def _window_open(self, window: dict) -> bool:
         # Persist wall-clock deadlines so reboot cannot renew the allowance.
@@ -1205,7 +1238,7 @@ class AudioCoordinator:
         window = self._new_window()
         kinds = ("source", "sink") if vr else tuple(self.data["original"])
         self.data["routing"] = {**window, "vr": vr,
-            "defaults": {kind: dict(window) for kind in kinds}}
+            "defaults": {kind: (dict(window) if vr else {}) for kind in kinds}}
         self.persist()
 
     def _finish_route(self, route: dict, result: str, label: str, status: str) -> None:
@@ -1213,18 +1246,33 @@ class AudioCoordinator:
         log(f"WiVRn audio {label}: {status}")
 
     def _route_once(self, route: dict, current: str, target: str, vr: bool,
-                    apply: Callable[[], None], read: Callable[[], str], label: str) -> None:
+                    apply: Callable[[], bool], read: Callable[[], str], label: str) -> None:
         """A successful readback, external change, deadline or budget ends a route."""
+        # A server can report the desired speaker as its temporary fallback
+        # while its configured default still points to the vanished headset.
+        # On exit explicitly select the saved endpoint once, then verify it.
+        selected = bool(target) and current == target and (vr or route.get("applied") == target)
         if route.get("result"):
+            if not vr and route["result"] == "released" and selected:
+                self._finish_route(route, "verified", label, "verified " + target)
             return
+        if not vr and not target:
+            route["status"] = "waiting for saved desktop device"
+            route.pop("started_at", None)
+            return
+        if "started_at" not in route:
+            # A monitor or virtual device may return well after the headset
+            # disconnects. Bound the writes once restoration is possible.
+            route.update(self._new_window())
+            route.pop("observed", None)
         if not self._window_open(route):
             self._finish_route(route, "released", label, "retry window expired; control released")
             return
-        if target and current == target:
+        if selected:
             self._finish_route(route, "verified", label, "verified " + target + "; control released")
             return
         previous = route.get("observed")
-        if previous and current and current != previous:
+        if vr and previous and current and current != previous:
             self._finish_route(route, "released", label, "device changed externally; keeping " + current)
             return
         route["observed"] = current
@@ -1232,29 +1280,35 @@ class AudioCoordinator:
             self._finish_route(route, "released", label, "retry limit reached; control released")
             return
         route["status"] = "waiting for device within retry window" if not target else "waiting to retry " + target
-        if (not target or not current or time.time() < route.get("next_attempt", 0)
+        if (not target or (vr and not current) or time.time() < route.get("next_attempt", 0)
                 or not self.may_route(vr) or self.evidence is not vr):
             return
         # Record the attempt BEFORE the command. A crash cannot reset its budget.
         route["attempts"] = route.get("attempts", 0) + 1
         route["next_attempt"] = time.time() + self.RETRY_SECONDS
         if not self.persist():
+            route["attempts"] -= 1
             return
         # Device enumeration and journal I/O can take time. Recheck both the
         # selected device and permission immediately before a mutating command.
         actual = read()
         if actual != current:
-            if actual:
+            route["attempts"] -= 1
+            if not vr:
+                route["observed"] = actual
+            elif actual:
                 self._finish_route(route, "verified" if actual == target else "released", label,
                                    "device changed during routing; keeping " + actual)
             return
         if not self._window_open(route) or not self.may_route(vr) or self.evidence is not vr:
             return
         log(f"WiVRn audio {label}: attempt {route['attempts']}/{self.ROUTE_ATTEMPTS} target={target!r}")
-        apply()
+        applied = apply()
+        if applied and not vr:
+            route["applied"] = target
         actual = read()
         route["observed"] = actual or current
-        if actual == target:
+        if actual == target and (vr or applied):
             self._finish_route(route, "verified", label, "verified " + target + "; control released")
         elif route["attempts"] >= self.ROUTE_ATTEMPTS:
             self._finish_route(route, "released", label, "retry limit reached; control released")
@@ -1262,15 +1316,25 @@ class AudioCoordinator:
     def process_state(self, now: float) -> None:
         with self.evidence_lock:
             observed, stable = self.evidence, self.machine.stable
+        if not self.data["in_vr"]:
+            if observed is True and "entry_defaults" not in self.data:
+                # Freeze on first connection evidence, before the seven-second
+                # confirmation interval gives audio policy time to pick a fallback.
+                self.data["entry_defaults"] = self._snapshot_desktop()
+                self.persist()
+            elif observed is False and "entry_defaults" in self.data and not stable:
+                del self.data["entry_defaults"]
+                self.persist()
         changed = stable != self.data["in_vr"]
         if changed:
             log(f"WiVRn confirmed headset {'connected' if stable else 'disconnected'}")
-            self.data["in_vr"] = stable
-            self.data["overridden"] = []
             if stable:
-                self.data["original"] = dict(self.data["desktop"])
+                self.data["original"] = self.data.pop("entry_defaults",
+                    {**self.data["desktop"], **self.data["original"]})
                 self.data["last_applied"] = {}
                 self.data["easyeffects_was_running"] = _easyeffects_is_running()
+            self.data["in_vr"] = stable
+            self.data["overridden"] = []
             self._begin_routing(stable)
             self.next_scan = 0.0
             self.preferences.next_check = 0.0
@@ -1293,54 +1357,62 @@ class AudioCoordinator:
         self.process_state(now)
 
     def reconcile(self, observed: bool | None) -> None:
-        if observed is None or (self.machine.stable and observed is False):
+        vr = self.data["in_vr"]
+        if observed is not vr or self.machine.stable != vr:
             self.current = None
             return
         routing = self.data.get("routing")
         if routing is None:
             return
+        if not vr and self.data.get("easyeffects_paused"):
+            _restore_easyeffects_after_vr()
+            if _easyeffects_is_running():
+                self.data["easyeffects_paused"] = False
+                self.data["easyeffects_was_running"] = False
         sources, sinks = _pactl_nodes("sources"), _pactl_nodes("sinks")
         if not sources and not sinks:
             return
-        defaults = {"source": _pactl_default("source"), "sink": _pactl_default("sink")}
         all_nodes = {"source": sources, "sink": sinks}
+        missing = [kind for kind in all_nodes if kind not in self.data["original"]
+                   and not routing["defaults"].get(kind, {}).get("result")]
+        if vr and missing:
+            # The audio server may have been unavailable at connect time. Fill
+            # only missing entries, before issuing either default-device write.
+            names = _pactl_server_defaults()
+            for kind in missing:
+                selected = _node_by_name(all_nodes[kind], names.get(kind) or _pactl_default(kind))
+                identity = self._remember_desktop(kind, selected)
+                if identity:
+                    self.data["original"][kind] = identity
         original_source = self.data["original"].get("source") or self.data["desktop"].get("source", {})
         self.capture_desktop_source = _resolve_audio_identity(original_source, sources) or _first_non_wivrn_audio_name(sources)
-        vr = self.machine.stable
         vr_source = next((n for n in sources if _is_wivrn_node(n)), None)
         vr_sink = next((n for n in sinks if _is_wivrn_node(n)), None)
         vr_nodes = {"source": vr_source, "sink": vr_sink}
         for kind, nodes in all_nodes.items():
             route = routing["defaults"].get(kind)
-            current = _node_by_name(nodes, defaults[kind])
-            if vr and current and not _is_wivrn_node(current):
-                # Capture the live choice before our first write, and respect
-                # a subsequent selection after releasing a completed route.
-                if route and ("observed" not in route or route.get("result")):
-                    self.data["original"][kind] = _audio_identity(current)
-                    self._remember_desktop(kind, current)
-            if route:
-                target = (vr_nodes[kind]["name"] if vr_nodes[kind] else "") if vr else self._desktop_target(
-                    kind, self.data["original"].get(kind, {}), nodes)
-                # Use only known history for fallbacks. If none is connected,
-                # wait briefly, then leave the live choice alone.
-                self._route_once(route, defaults[kind], target, vr,
+            default_name = _pactl_default(kind)
+            if route is not None:
+                if vr:
+                    target = vr_nodes[kind]["name"] if vr_nodes[kind] else ""
+                    if kind not in self.data["original"] and default_name != target:
+                        self.default_status[kind] = "waiting for desktop selection before switching"
+                        continue
+                else:
+                    target = _resolve_audio_identity(self.data["original"].get(kind, {}), nodes,
+                                                     require_endpoint=True)
+                self._route_once(route, default_name, target, vr,
                     lambda k=kind, t=target: _set_default_audio(k, t),
                     lambda k=kind: _pactl_default(k), "default " + kind)
                 self.default_status[kind] = route.get("status", "waiting for headset evidence")
-                if route.get("result"):
-                    if vr:
-                        selected = _node_by_name(nodes, _pactl_default(kind))
-                        if selected and not _is_wivrn_node(selected):
-                            self.data["original"][kind] = _audio_identity(selected)
-                            self._remember_desktop(kind, selected)
-                        elif route["result"] == "verified":
-                            self.data["last_applied"][kind] = target
+                if route.get("result") == "verified":
+                    if vr and target:
+                        self.data["last_applied"][kind] = target
                     elif not vr:
                         self.data["original"].pop(kind, None)
                         self.data["last_applied"].pop(kind, None)
             elif not vr:
-                self.default_status[kind] = "desktop choice " + (defaults[kind] or "unavailable")
+                self.default_status[kind] = "desktop choice " + (default_name or "unavailable")
             if not vr and kind not in self.data["original"] and self.machine.candidate is not True:
                 current = _node_by_name(nodes, _pactl_default(kind))
                 if current and not _is_wivrn_node(current):
@@ -1352,11 +1424,6 @@ class AudioCoordinator:
             self.current = None
             self._route_discord(False, sources, sinks)
             self.preferences.sync(False, lambda: self.may_route(False) and self.persist())
-            if self.data.get("easyeffects_paused"):
-                _restore_easyeffects_after_vr()
-                if _easyeffects_is_running():
-                    self.data["easyeffects_paused"] = False
-                    self.data["easyeffects_was_running"] = False
             self.persist()
             return
         if not vr_source and not vr_sink:
@@ -1719,7 +1786,8 @@ FAST_PASTE_RESTORE_DELAY = float(os.environ.get("KDICTATE_FAST_PASTE_RESTORE_DEL
 REALTIME_FIRST_CHUNK_SECONDS = float(os.environ.get("KDICTATE_REALTIME_FIRST_CHUNK_SECONDS", "0.75"))
 REALTIME_MIN_INTERVAL_SECONDS = float(os.environ.get("KDICTATE_REALTIME_MIN_INTERVAL_SECONDS", "0.75"))
 REALTIME_MIN_ADVANCE_SECONDS = float(os.environ.get("KDICTATE_REALTIME_MIN_ADVANCE_SECONDS", "0.45"))
-MAX_RECORD_SECONDS = float(os.environ.get("KDICTATE_MAX_RECORD_SECONDS", "90"))
+# An explicitly configured recording limit is opt-in. Silence ends normal dictation.
+MAX_RECORD_SECONDS = float(os.environ.get("KDICTATE_MAX_RECORD_SECONDS", "0"))
 SILENCE_TO_FINISH_SECONDS = float(os.environ.get("KDICTATE_SILENCE_TO_FINISH_SECONDS", "1.55"))
 REALTIME_SILENCE_TO_FINISH_SECONDS = float(os.environ.get("KDICTATE_REALTIME_SILENCE_TO_FINISH_SECONDS", "2.85"))
 
@@ -1805,8 +1873,23 @@ _REALTIME_REPEAT_MAX_RUNS = int(os.environ.get("KDICTATE_REALTIME_REPEAT_MAX_RUN
 _REALTIME_MAX_TEXT_GROWTH_RATIO = float(os.environ.get("KDICTATE_REALTIME_MAX_TEXT_GROWTH_RATIO", "2.35"))
 
 
+def _join_transcript_segments(segments: Iterable[tuple[float, float, str]]) -> str:
+    """Mark pauses between segments for the final punctuation pass."""
+    parts = []
+    previous_end = None
+    for start, end, raw in segments:
+        words = " ".join(raw.split())
+        if not words:
+            continue
+        if previous_end is not None:
+            parts.append("\n" if start - previous_end >= 0.65 and LANGUAGE == "en" else " ")
+        parts.append(words)
+        previous_end = end
+    return "".join(parts)
+
+
 def _word_tokens(text: str) -> list[str]:
-    return re.findall(r"[A-Za-z0-9']+", text or "")
+    return re.findall(r"[A-Za-z0-9'’]+", text or "")
 
 
 def looks_like_realtime_loop(text: str) -> bool:
@@ -1865,7 +1948,7 @@ def repair_missing_sentence_punctuation(text: str) -> str:
     }
 
     pronoun_like_starters = {
-        "This", "It", "There", "These", "Those",
+        "This", "That", "It", "There", "These", "Those",
         "You", "We", "They", "He", "She",
     }
 
@@ -1876,40 +1959,53 @@ def repair_missing_sentence_punctuation(text: str) -> str:
     }
 
     def fix_boundary(match: re.Match) -> str:
-        previous_word = match.group(1)
-        next_word = match.group(2)
+        previous_word, gap, starter, contraction = match.groups()
+        paused = gap == "\n"
+        next_word = starter.capitalize() if paused else starter
 
-        if next_word not in sentence_starters:
+        article = next_word in {"The", "A", "An"}
+        if next_word not in sentence_starters and not (paused and (article or next_word == "That")):
             return match.group(0)
 
-        if previous_word.lower() in continuation_words:
+        if previous_word.lower() in continuation_words or (
+                paused and previous_word.lower() in {"think", "thought", "know", "knew", "said", "say",
+                                                       "hope", "wish", "sure", "wonder", "believe", "what", "why", "how"}):
             return match.group(0)
 
-        if len(previous_word) < 4 and not previous_word.isdigit() and next_word != "I":
+        # "I" is capitalized inside sentences too ("the file I sent").
+        if not paused and (next_word == "I" or previous_word[:1].isupper()
+                           or (len(previous_word) < 4 and not previous_word.isdigit())):
             return match.group(0)
 
-        before_words = _word_tokens(text[max(0, match.start() - 120):match.start(2)])
-        after_words = _word_tokens(text[match.start(2):match.end(2) + 120])
+        before_words = _word_tokens(text[max(0, match.start() - 120):match.start(3)])
+        after_words = _word_tokens(text[match.start(3):match.end(3) + 120])
 
         # Require a little context on both sides so short phrases do not get chopped up.
-        if len(before_words) < 3 or len(after_words) < 2:
+        if len(before_words) < (2 if paused else 3) or len(after_words) < 2:
             return match.group(0)
 
-        # "It/This/They/etc." are only split when the next word looks sentence-like.
-        # This avoids cases like "delete This file" or "move These folders".
-        if next_word in pronoun_like_starters:
-            following_word = after_words[1].lower() if len(after_words) > 1 else ""
+        # An article may just introduce the object of the preceding verb.
+        # Require a subject and predicate ("the output is ...") after a pause.
+        if article and (len(after_words) < 3 or after_words[2].lower() not in likely_sentence_verbs):
+            return match.group(0)
+
+        # A demonstrative can introduce a noun phrase ("move these folders").
+        # A personal pronoun after a timed pause gives stronger evidence.
+        personal_subject = paused and next_word in {"It", "You", "We", "They", "He", "She"}
+        if next_word in pronoun_like_starters and not contraction and not personal_subject:
+            following_word = after_words[1].lower()
             if following_word not in likely_sentence_verbs:
                 return match.group(0)
 
-        return f"{previous_word}. {next_word}"
+        return f"{previous_word}. "
 
-    return re.sub(r"\b([a-z0-9][a-z0-9']*)\s+([A-Z][A-Za-z']+)\b", fix_boundary, text)
+    return re.sub(r"\b([A-Za-z0-9][A-Za-z0-9'’]*)(\n|[ \t]+(?=[A-Z]))"
+                  r"(?=([A-Za-z]+)(?:['’]([A-Za-z]+))?\b)", fix_boundary, text)
 
 
 def normalize_transcript_text(text: str, *, final: bool = False) -> str:
     """Lightly clean Whisper dictation without rewriting the user's words."""
-    text = " ".join((text or "").split()).strip()
+    text = (text or "").strip()
     if not text:
         return ""
 
@@ -1922,7 +2018,7 @@ def normalize_transcript_text(text: str, *, final: bool = False) -> str:
     text = re.sub(r"([(\[\{])\s+", r"\1", text)
     text = re.sub(r"([.!?])([A-Za-z])", r"\1 \2", text)
 
-    text = repair_missing_sentence_punctuation(text)
+    text = " ".join(repair_missing_sentence_punctuation(text).split())
 
     # Capitalize only after clear sentence boundaries.
     def cap_sentence(match: re.Match) -> str:
@@ -3177,7 +3273,11 @@ class ModelManager:
             name="KDictateModelWarmup",
         ).start()
 
-def transcribe_with_whisper_cpp(wav_path: str) -> str:
+# Whisper uses this as a style example for English final decoding.
+_PUNCTUATION_PROMPT = "Hello there. How are you? I'm doing well, thanks."
+
+
+def transcribe_with_whisper_cpp(wav_path: str, *, realtime: bool = False) -> str:
     """Transcribe via whisper.cpp, usually Vulkan on AMD/Intel/non-NVIDIA GPUs."""
     bin_path = Path(WHISPER_CPP_BIN).expanduser()
     model_path = Path(WHISPER_CPP_MODEL).expanduser()
@@ -3212,24 +3312,26 @@ def transcribe_with_whisper_cpp(wav_path: str) -> str:
         if not model_path.exists():
             raise RuntimeError(f"whisper.cpp model not found: {model_path}")
 
-    # whisper-cli writes plain text to stdout with -otxt disabled by default in
-    # newer builds; -nt removes timestamps, -np removes progress noise.
     cmd = [
         str(bin_path),
         "-m", str(model_path),
         "-f", wav_path,
         "-l", LANGUAGE,
-        "-nt",
         "-np",
     ]
+    timed = not realtime and LANGUAGE == "en"
+    if timed:
+        cmd.extend(["--prompt", _PUNCTUATION_PROMPT])
+    else:
+        cmd.append("-nt")
 
     log(f"Running whisper.cpp backend: {' '.join(cmd)}")
+    # InferenceService bounds the worker and its children using the WAV duration.
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        timeout=max(90.0, MAX_RECORD_SECONDS * 4.0),
         check=False,
     )
 
@@ -3247,7 +3349,17 @@ def transcribe_with_whisper_cpp(wav_path: str) -> str:
             and "system_info" not in line
             and "main:" not in line
         ]
-        text = " ".join(lines).strip()
+        text = "\n".join(lines).strip()
+
+    if timed:
+        stamp = r"(\d+:\d{2}:\d{2}[.,]\d{3})"
+        lines = re.findall(r"^\s*\[" + stamp + " --> " + stamp + r"\][ \t]*(.*)$", text, re.MULTILINE)
+        if lines:
+            def seconds(value: str) -> float:
+                hours, minutes, second = value.replace(",", ".").split(":")
+                return int(hours) * 3600 + int(minutes) * 60 + float(second)
+
+            return _join_transcript_segments((seconds(start), seconds(end), line) for start, end, line in lines)
 
     return " ".join(text.split())
 
@@ -3263,7 +3375,10 @@ class AudioState:
     adaptive_noise_floor: float = 0.0
     last_noise_adapt_at: float = 0.0
     started_at: float = 0.0
-    last_speech_at: float = 0.0
+    captured_samples: int = 0
+    analyzed_samples: int = 0
+    last_speech_sample: int = 0
+    last_signal_sample: int = 0
     speech_seen: bool = False
     noise: list[float] = dataclasses.field(default_factory=list)
     rms_window: list[float] = dataclasses.field(default_factory=list)
@@ -3450,15 +3565,19 @@ def inference_worker_main() -> int:
                             if BACKEND == "whisper.cpp":
                                 if not Path(WHISPER_CPP_BIN).is_file():
                                     raise RuntimeError("whisper.cpp executable is missing")
-                                text = transcribe_with_whisper_cpp(path) if path else ""
+                                text = transcribe_with_whisper_cpp(path, realtime=request["realtime"]) if path else ""
                             else:
                                 model = ModelManager.load()
                                 if path:
                                     segments, _info = model.transcribe(path, language=LANGUAGE, task="transcribe",
                                         beam_size=1 if request["realtime"] else 5, vad_filter=False,
                                         condition_on_previous_text=False, temperature=0.0,
+                                        initial_prompt=_PUNCTUATION_PROMPT if LANGUAGE == "en" and not request["realtime"] else None,
                                         no_speech_threshold=0.35, compression_ratio_threshold=2.4)
-                                    text = " ".join(segment.text.strip() for segment in segments).strip()
+                                    if request["realtime"]:
+                                        text = " ".join(segment.text.strip() for segment in segments).strip()
+                                    else:
+                                        text = _join_transcript_segments((s.start, s.end, s.text) for s in segments)
                                 else:
                                     # Actually execute CUDA before reporting GPU warmup ready.
                                     import numpy as np
@@ -3572,8 +3691,10 @@ class DictationEngine:
                         return
                     if not state.started_at:
                         state.started_at = now
-                        state.last_speech_at = now
                     state.frames.append(mono)
+                    state.captured_samples += len(mono)
+                    if rms >= max(0.0018, state.noise_floor * 2.2):
+                        state.last_signal_sample = state.captured_samples
                     state.latest_rms = rms
                     state.rms_window = (state.rms_window + [rms])[-AUDIO_RMS_AVERAGE_WINDOW:]
                     state.latest_avg_rms = float(np.mean(state.rms_window))
@@ -3618,25 +3739,24 @@ class DictationEngine:
                 min_silence_duration_ms=150, speech_pad_ms=0)
         except Exception:
             get_speech_timestamps = None
-        previous_samples = 0
-        floor = 0.001
         while session == self.session_id and self.recording:
             time.sleep(0.12)
             with self.lock:
+                total = state.captured_samples
+                if total == state.analyzed_samples:
+                    continue
                 recent = []
-                total = sum(len(f) for f in state.frames)
-                remaining = int(state.samplerate * 1.5)
+                # Include every new sample even if model startup or scheduling
+                # delayed this pass. Keep context for the normal short updates.
+                remaining = max(int(state.samplerate * 1.5), total - state.analyzed_samples)
                 for frame in reversed(state.frames):
                     recent.append(frame)
                     remaining -= len(frame)
                     if remaining <= 0:
                         break
-                rms = state.latest_avg_rms
-            if total == previous_samples or not recent:
-                continue
-            previous_samples = total
             audio = np.concatenate(list(reversed(recent)))
-            speech_end = None
+            window_start = total - len(audio)
+            speech_end = 0
             if get_speech_timestamps is not None:
                 try:
                     count = max(1, int(len(audio) * 16000 / state.samplerate))
@@ -3644,22 +3764,31 @@ class DictationEngine:
                         np.arange(len(audio)), audio).astype(np.float32)
                     segments = get_speech_timestamps(resampled, options, sampling_rate=16000)
                     if segments:
-                        speech_end = (total - len(audio)) / state.samplerate + segments[-1]["end"] / 16000
+                        speech_end = window_start + round(segments[-1]["end"] * state.samplerate / 16000)
                 except Exception as exc:
                     log(f"Local speech detector falling back to energy: {exc}")
                     get_speech_timestamps = None
-            else:
-                # No startup calibration: early speech cannot poison the floor.
-                if rms >= max(0.0018, floor * 2.2):
-                    speech_end = total / state.samplerate
-                elif rms > 1e-7:
-                    floor += (rms - floor) * (0.04 if rms < floor else 0.01)
+            floor = state.noise_floor
+            if not speech_end:
+                # Quiet speech can fall below the model's confidence threshold.
+                # Look for sustained rises above the local background. A steady
+                # fan or one loud sample shouldn't keep the microphone open.
+                width = max(1, round(state.samplerate * 0.032))
+                blocks = len(audio) // width
+                if blocks >= 2:
+                    levels = np.sqrt(np.mean(audio[:blocks * width].reshape(blocks, width) ** 2, axis=1))
+                    floor = float(np.percentile(levels, 20))
+                    above = levels > max(0.0018, floor * 2.2)
+                    runs = np.flatnonzero(above[:-1] & above[1:])
+                    if runs.size:
+                        speech_end = window_start + (int(runs[-1]) + 2) * width
             with self.lock:
                 if session != self.session_id or not self.recording:
                     return
-                if speech_end is not None:
+                state.analyzed_samples = total
+                if speech_end:
                     state.speech_seen = True
-                    state.last_speech_at = max(state.last_speech_at, state.started_at + speech_end)
+                    state.last_speech_sample = max(state.last_speech_sample, min(total, speech_end))
                 state.noise_floor = floor
 
     def tick(self) -> None:
@@ -3677,21 +3806,32 @@ class DictationEngine:
                 threading.Thread(target=self._close_stream, args=(stream,), daemon=True).start()
                 self._post(session, "error", "Microphone did not deliver audio. Check the selected input.")
             return
-        age = now - state.started_at
-        if self.last_audio_at and now - self.last_audio_at > 3.0:
-            self.finish()  # preserve the usable part after a device interruption
-            return
+        with self.lock:
+            # A stalled device supplies no evidence of silence. Give it time
+            # to resume. If capture was lost, recover the text without pasting.
+            gap = now - self.last_audio_at
+            if gap > 3.0:
+                if gap >= 21.0:
+                    self.finish(interrupted=True)
+                return
         if state.speech_seen:
             self.ui.set_status("listening", "Listening live" if realtime_transcription_enabled() else "Listening",
                 "Transcribing as you speak." if realtime_transcription_enabled() else "Pause to finish.")
         if realtime_transcription_enabled():
             self._maybe_realtime_transcribe(now)
-        if state.speech_seen and now - state.last_speech_at >= active_silence_to_finish_seconds() and age >= 0.7:
-            self.finish()
-        elif age >= MAX_RECORD_SECONDS or (not state.speech_seen and age >= 21.0):
-            self.finish()  # uncertainty is resolved by final transcription, not discard
+        with self.lock:
+            duration = state.captured_samples / state.samplerate
+            backlog = state.captured_samples - state.analyzed_samples
+            quiet = (state.analyzed_samples - state.last_speech_sample) / state.samplerate
+            threshold = active_silence_to_finish_seconds() if state.speech_seen else 21.0
+            # Let the detector examine any new signal before committing a paste,
+            # even if the most recent callback has already gone quiet again.
+            caught_up = (backlog <= state.samplerate * min(1.5, threshold)
+                         and state.last_signal_sample <= state.analyzed_samples)
+            if (caught_up and quiet >= threshold and duration >= 0.7) or (0 < MAX_RECORD_SECONDS <= duration):
+                self.finish()
 
-    def finish(self) -> None:
+    def finish(self, *, interrupted: bool = False) -> None:
         with self.lock:
             if not self.recording or self.finalizing:
                 return
@@ -3702,7 +3842,7 @@ class DictationEngine:
             frames, samplerate = list(self.state.frames), self.state.samplerate
         threading.Thread(target=self._close_stream, args=(stream,), daemon=True).start()
         self.ui.set_status("transcribing", "Transcribing", f"Whisper {MODEL_NAME} via {BACKEND}")
-        threading.Thread(target=self._transcribe_worker, args=(frames, samplerate, session), daemon=True,
+        threading.Thread(target=self._transcribe_worker, args=(frames, samplerate, session, interrupted), daemon=True,
                          name="VerbatimFinalTranscription").start()
 
     def _write_wav_and_transcribe(self, frames, samplerate: int, *, realtime: bool, session: int) -> str:
@@ -3710,7 +3850,7 @@ class DictationEngine:
         import soundfile as sf
         if not frames:
             return ""
-        audio = np.concatenate(frames).astype(np.float32)
+        audio = np.concatenate(frames).astype(np.float32, copy=False)
         if audio.size < samplerate * (0.65 if realtime else 0.15):
             return ""
         if float(np.max(np.abs(audio))) < 0.0001:
@@ -3739,10 +3879,11 @@ class DictationEngine:
         if self.realtime_busy or self.cancelled or now - self.realtime_last_start < REALTIME_MIN_INTERVAL_SECONDS:
             return
         with self.lock:
-            frames, samplerate = list(self.state.frames), self.state.samplerate
-        seconds = sum(len(f) for f in frames) / samplerate
-        if seconds < REALTIME_FIRST_CHUNK_SECONDS or seconds - self.realtime_last_audio_seconds < REALTIME_MIN_ADVANCE_SECONDS:
-            return
+            samplerate = self.state.samplerate
+            seconds = self.state.captured_samples / samplerate
+            if seconds < REALTIME_FIRST_CHUNK_SECONDS or seconds - self.realtime_last_audio_seconds < REALTIME_MIN_ADVANCE_SECONDS:
+                return
+            frames = list(self.state.frames)
         self.realtime_busy = True
         self.realtime_last_start, self.realtime_last_audio_seconds = now, seconds
         threading.Thread(target=self._realtime_worker, args=(frames, samplerate, self.session_id), daemon=True).start()
@@ -3761,7 +3902,7 @@ class DictationEngine:
             if session == self.session_id:
                 self.realtime_busy = False
 
-    def _transcribe_worker(self, frames, samplerate: int, session: int) -> None:
+    def _transcribe_worker(self, frames, samplerate: int, session: int, interrupted: bool = False) -> None:
         try:
             text = self._write_wav_and_transcribe(frames, samplerate, realtime=False, session=session)
             text = normalize_transcript_text(text, final=True)
@@ -3769,7 +3910,10 @@ class DictationEngine:
                 return
             if text and not looks_like_realtime_loop(text):
                 atomic_json_write(APP_DIR / "last-transcript.json", {"text": text, "time": time.time()})
-                self._post(session, "transcribed", text)
+                if interrupted:
+                    self._post(session, "error", "Microphone stopped delivering audio. Partial text saved to last-transcript.json.")
+                else:
+                    self._post(session, "transcribed", text)
             else:
                 self._post(session, "cancel", "no speech recognized")
         except Exception as exc:
