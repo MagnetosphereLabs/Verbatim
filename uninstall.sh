@@ -19,18 +19,30 @@ for arg in "${@:-}"; do
 done
 
 if [ "$(id -u)" -eq 0 ]; then
-  echo "Do not run this uninstall script with sudo."
-  echo
-  echo "Use:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/MagnetosphereLabs/Verbatim/main/uninstall.sh | bash"
-  echo
-  echo "Reason: Verbatim is installed as a per-user app with a user service and user shortcut."
-  echo "Use --purge-system if you also want to remove the optional system udev/module files."
+  echo 'Run the uninstaller as the desktop user who installed Verbatim. Leave sudo off the command.' >&2
   exit 1
 fi
 
-echo "Verbatim uninstaller"
-echo
+stage='starting removal'
+failure_message=''
+shortcut_note=''
+system_note=''
+step() {
+  stage=$1
+  printf '%s...\n' "${stage^}"
+}
+finish_uninstall() {
+  local status=$?
+  if (( status == 130 || status == 143 )); then
+    printf '\nVerbatim removal was interrupted.\n' >&2
+  elif (( status != 0 )); then
+    printf '\n%s\n' "${failure_message:-Removal stopped while $stage.}" >&2
+  fi
+  exit "$status"
+}
+trap finish_uninstall EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 APP_DIRS=(
   "$HOME/.local/share/verbatim"
@@ -59,7 +71,15 @@ AUTOSTART_FILES=(
   "$HOME/.config/autostart/kdictate-cosmic.desktop"
 )
 
-echo "Stopping running daemons..."
+SYSTEM_FILES=(
+  /etc/udev/rules.d/70-verbatim-input.rules
+  /etc/udev/rules.d/80-verbatim-uinput.rules
+  /etc/udev/rules.d/80-kdictate-uinput.rules
+  /etc/modules-load.d/verbatim-uinput.conf
+  /etc/modules-load.d/kdictate-uinput.conf
+)
+
+step 'stopping Verbatim'
 
 for bin in "${BIN_FILES[@]}"; do
   if [ -x "$bin" ]; then
@@ -78,23 +98,23 @@ pkill -f '/verbatim.py daemon' >/dev/null 2>&1 || true
 pkill -f 'kdictate-cosmic/app/kdictate.py daemon' >/dev/null 2>&1 || true
 pkill -f 'verbatim/app/kdictate.py daemon' >/dev/null 2>&1 || true
 
-echo "Removing desktop shortcuts..."
+step 'removing desktop shortcuts and integrations'
 
 for app in "${APP_DIRS[@]}"; do
   if [ -x "$app/venv/bin/python" ] && [ -f "$app/scripts/super_key_guard.py" ]; then
-    if ! "$app/venv/bin/python" "$app/scripts/super_key_guard.py" --stop; then
-      echo 'Could not restore the Super-key menu shortcut. Application files were retained so restoration can be retried.' >&2
+    if ! "$app/venv/bin/python" "$app/scripts/super_key_guard.py" --stop >/dev/null 2>&1; then
+      failure_message='Your desktop could not restore its Super-key shortcut. The application files are still available. Run the uninstaller again from your desktop session.'
       exit 1
     fi
   fi
   if [ -x "$app/venv/bin/python" ] && [ -f "$app/scripts/register_desktop_shortcut.py" ]; then
-    "$app/venv/bin/python" "$app/scripts/register_desktop_shortcut.py" --remove >/dev/null 2>&1 || true
+    "$app/venv/bin/python" "$app/scripts/register_desktop_shortcut.py" --remove >/dev/null 2>&1 ||
+      shortcut_note='Check your keyboard settings for a remaining Verbatim shortcut.'
   elif [ -x "$app/venv/bin/python" ] && [ -f "$app/scripts/register_cosmic_shortcut.py" ]; then
-    "$app/venv/bin/python" "$app/scripts/register_cosmic_shortcut.py" --remove >/dev/null 2>&1 || true
+    "$app/venv/bin/python" "$app/scripts/register_cosmic_shortcut.py" --remove >/dev/null 2>&1 ||
+      shortcut_note='Check your keyboard settings for a remaining Verbatim shortcut.'
   fi
 done
-
-echo "Removing WayVR integration..."
 
 WAYVR_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/wayvr"
 WAYVR_WATCH="$WAYVR_CONFIG/theme/gui/watch.xml"
@@ -104,7 +124,8 @@ WAYVR_BACKUP="$WAYVR_CONFIG/verbatim-backups"
 
 mkdir -p "$WAYVR_BACKUP" 2>/dev/null || true
 
-python3 - "$WAYVR_WATCH" "$WAYVR_KEYBOARD" "$WAYVR_BACKUP" <<'PY' || true
+wayvr_cleanup=0
+python3 - "$WAYVR_WATCH" "$WAYVR_KEYBOARD" "$WAYVR_BACKUP" 2>/dev/null <<'PY' || wayvr_cleanup=$?
 from pathlib import Path
 import re
 import shutil
@@ -222,7 +243,7 @@ rm -f "$WAYVR_MIC_ICON"
 rm -f "$WAYVR_CONFIG/theme/verbatim-panel-whisper.xml"
 rmdir "$WAYVR_CONFIG/theme" "$WAYVR_CONFIG/theme/gui" 2>/dev/null || true
 
-echo "Removing user services and autostart entries..."
+step 'removing application files and startup entries'
 
 for file in "${SERVICE_FILES[@]}"; do
   rm -f "$file"
@@ -237,13 +258,9 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user reset-failed >/dev/null 2>&1 || true
 fi
 
-echo "Removing commands..."
-
 for bin in "${BIN_FILES[@]}"; do
   rm -f "$bin"
 done
-
-echo "Removing application files..."
 
 for app in "${APP_DIRS[@]}"; do
   rm -rf "$app"
@@ -252,30 +269,28 @@ done
 rm -f "$HOME/scan-whisper-dictation.sh"
 
 if [ "$PURGE_SYSTEM" -eq 1 ]; then
-  echo "Removing optional system uinput configuration..."
+  step 'removing system input settings'
   if ! command -v sudo >/dev/null 2>&1; then
-    echo "sudo is required for --purge-system, but sudo was not found." >&2
+    system_note='Removing the system input settings requires sudo. Once it is available, run the uninstaller again with --purge-system.'
   else
-    sudo rm -f \
-      /etc/udev/rules.d/70-verbatim-input.rules \
-      /etc/udev/rules.d/80-verbatim-uinput.rules \
-      /etc/udev/rules.d/80-kdictate-uinput.rules \
-      /etc/modules-load.d/verbatim-uinput.conf \
-      /etc/modules-load.d/kdictate-uinput.conf
+    sudo rm -f "${SYSTEM_FILES[@]}"
 
     sudo udevadm control --reload-rules >/dev/null 2>&1 || true
     sudo udevadm trigger >/dev/null 2>&1 || true
   fi
 else
-  echo
-  echo "Left optional system uinput files in place, if present."
-  echo "They are harmless and may be used by other Wayland automation tools."
-  echo
-  echo "To remove them too, run:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/MagnetosphereLabs/Verbatim/main/uninstall.sh | bash -s -- --purge-system"
+  for file in "${SYSTEM_FILES[@]}"; do
+    if [ -e "$file" ]; then
+      system_note='To also remove the system input settings, run the uninstaller with --purge-system.'
+      break
+    fi
+  done
 fi
 
-echo
-echo "Verbatim removed."
-echo "Legacy KDictate Cosmic files were also removed if present."
+printf '\nVerbatim removed.\n'
+if [ -n "$shortcut_note" ]; then printf '%s\n' "$shortcut_note"; fi
+if (( wayvr_cleanup != 0 )) && { [ -f "$WAYVR_WATCH" ] || [ -f "$WAYVR_KEYBOARD" ]; }; then
+  printf '%s\n' 'WayVR layout cleanup was incomplete. Check the permissions on your WayVR configuration and run the uninstaller again.'
+fi
+if [ -n "$system_note" ]; then printf '%s\n' "$system_note"; fi
 
