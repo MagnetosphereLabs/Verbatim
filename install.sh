@@ -24,7 +24,7 @@ complete_bundle() {
   done
 }
 bootstrap_verbatim() (
-  local dependency bootstrap_directory
+  local dependency bootstrap_directory status
   for dependency in curl tar mktemp; do
     command -v "$dependency" >/dev/null || { echo "Install $dependency, then retry the Verbatim install command." >&2; exit 1; }
   done
@@ -32,14 +32,22 @@ bootstrap_verbatim() (
   trap 'rm -rf -- "$bootstrap_directory"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  echo 'Downloading the complete Verbatim update from GitHub...'
+  echo 'Downloading Verbatim...'
   # A single repository archive keeps every companion file at the same revision.
   # Complete staging happens before the installed daemon or files are touched.
   curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 300 \
     'https://github.com/MagnetosphereLabs/Verbatim/archive/refs/heads/main.tar.gz' \
-    --output "$bootstrap_directory/repository.tar.gz"
+    --output "$bootstrap_directory/repository.tar.gz" 2>/dev/null || {
+      status=$?
+      echo 'Verbatim could not finish downloading. Check your connection and try again.' >&2
+      exit "$status"
+    }
   tar --extract --gzip --file "$bootstrap_directory/repository.tar.gz" \
-    --directory "$bootstrap_directory" --strip-components=1 --no-same-owner --no-same-permissions
+    --directory "$bootstrap_directory" --strip-components=1 --no-same-owner --no-same-permissions 2>/dev/null || {
+      status=$?
+      echo 'Verbatim could not unpack the download. Check the available disk space and run setup again.' >&2
+      exit "$status"
+    }
   if ! complete_bundle "$bootstrap_directory"; then
     echo 'The downloaded repository is missing required Verbatim files. Your existing installation has not been changed.' >&2
     exit 1
@@ -73,10 +81,52 @@ BIN="$HOME/.local/bin"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 SERVICE_DIR="$CONFIG_DIR/systemd/user"
 mkdir -p "$APP" "$BIN" "$SERVICE_DIR" "$CONFIG_DIR/autostart"
-exec > >(tee -a "$APP/install.log") 2>&1
+INSTALL_LOG="$APP/install.log"
+# Keep the original terminal for progress, prompts and actionable failures.
+# All package, build and diagnostic output goes to the existing install log.
+exec 3>&1 4>&2 >>"$INSTALL_LOG" 2>&1
+stage='starting setup'
+failure_message=''
+CORE_REQUIREMENTS=''
+say() {
+  printf '%s\n' "$*"
+  printf '%s\n' "$*" >&3
+}
+step() {
+  stage=$1
+  say "${stage^}${2:-}..."
+}
+stop_setup() {
+  failure_message=$1
+  exit "${2:-1}"
+}
+finish_setup() {
+  local status=$?
+  if [ -n "$CORE_REQUIREMENTS" ]; then rm -f -- "$CORE_REQUIREMENTS" || :; fi
+  if (( status != 0 )); then
+    local message=${failure_message:-"Setup stopped while $stage."}
+    if (( status == 130 || status == 143 )); then message='Verbatim setup was interrupted.'; fi
+    printf '%s (exit %s)\n' "$message" "$status"
+    printf '\n%s\nDetails: %s\n' "$message" "$INSTALL_LOG" >&4
+  fi
+  exit "$status"
+}
+trap finish_setup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+printf '\n[%(%F %T %z)T] Verbatim setup\n' -1
+if [ -f "$APP/app/kdictate.py" ]; then
+  say 'Updating Verbatim'
+  completion='Verbatim updated.'
+else
+  say 'Installing Verbatim'
+  completion='Verbatim installed.'
+fi
 printf 'Installing Verbatim with %s packages into %s\n' "$FAMILY" "$APP"
-command -v sudo >/dev/null || { echo 'sudo is required for system dependency setup.' >&2; exit 1; }
-sudo -v
+step 'installing system packages'
+command -v sudo >/dev/null || stop_setup 'System package installation requires sudo. Install it and run setup again.'
+sudo -v >&3 2>&4 || stop_setup 'Administrator authorization is required to install the system packages.' "$?"
 packages() {
   case "$FAMILY" in
     apt) sudo apt-get install -y "$@" ;;
@@ -91,7 +141,7 @@ if [ "$FAMILY" = apt ]; then
   fi
 fi
 read -r -a BASE_PACKAGES <<< "$(verbatim_packages "$FAMILY" base)"
-packages "${BASE_PACKAGES[@]}"
+packages "${BASE_PACKAGES[@]}" || stop_setup 'Your package manager could not install the required system packages.' "$?"
 # Keep the existing desktop's portal implementation. Install the matching one
 # only if missing; do not replace PipeWire/PulseAudio or the user's audio policy.
 DESKTOP="${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-}}"
@@ -107,10 +157,11 @@ if [ "$PORTAL" != cosmic ]; then
     echo "Desktop portal package unavailable; retaining the installed portal backend."
   fi
 fi
+stage='checking desktop support'
 PYTHON="$(verbatim_python)"
 printf 'Using Python: %s (Verbatim keeps its own virtual environment)\n' "$PYTHON"
 "$PYTHON" -c 'import gi,cairo; gi.require_version("Gtk","4.0"); gi.require_version("Atspi","2.0"); from gi.repository import Gtk,Atspi' || {
-  echo 'The selected Python must match the distribution GTK and accessibility packages. VERBATIM_PYTHON, if set, must select that interpreter.' >&2; exit 1;
+  stop_setup 'The selected Python could not load the desktop libraries. Use the Python supplied by your distribution.'
 }
 # Preserve model/appearance/mic preferences when updating. Never source config
 # as shell code; paths and tokens can contain spaces or shell punctuation.
@@ -127,32 +178,31 @@ print(profile if profile in {'speed','balanced','quality'} else '')
 PY
 )"
 CHOICE="${VERBATIM_MODEL_CHOICE:-$OLD_PROFILE}"
-if [ -z "$CHOICE" ]; then
-  echo 'Model: 1 Speed (base.en), 2 Balanced (small.en, default), 3 Quality (large-v3).'
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    printf 'Selection [2]: ' >/dev/tty
-    read -r CHOICE </dev/tty || true
-  fi
+if [ -z "$CHOICE" ] && { exec {model_tty}<>/dev/tty; } 2>/dev/null; then
+  # A pipe can still have a controlling terminal. With none, use Balanced.
+  printf '\nChoose a dictation model\n  1  Speed     (base.en)\n  2  Balanced  (small.en, default)\n  3  Quality   (large-v3)\nSelection [2]: ' >&"$model_tty"
+  read -r -u "$model_tty" CHOICE || true
+  exec {model_tty}>&-
 fi
 case "${CHOICE:-2}" in
   1|speed) MODEL=base.en; PROFILE=speed ;;
   3|quality) MODEL=large-v3; PROFILE=quality ;;
   2|balanced) MODEL=small.en; PROFILE=balanced ;;
-  *) echo 'Invalid model selection.' >&2; exit 1 ;;
+  *) stop_setup 'Run setup again and select 1 (Speed), 2 (Balanced), or 3 (Quality).' ;;
 esac
 CPU_THREADS="$(nproc 2>/dev/null || echo 1)"
 PERCENT="${VERBATIM_BUILD_CPU_PERCENT:-50}"
-[[ "$PERCENT" =~ ^[0-9]+$ ]] && [ "$PERCENT" -ge 1 ] && [ "$PERCENT" -le 100 ] || { echo 'Build CPU percent must be 1–100.' >&2; exit 1; }
+[[ "$PERCENT" =~ ^[0-9]+$ ]] && [ "$PERCENT" -ge 1 ] && [ "$PERCENT" -le 100 ] || stop_setup 'Set VERBATIM_BUILD_CPU_PERCENT to a number from 1 to 100 and run setup again.'
 BUILD_JOBS=$((CPU_THREADS * PERCENT / 100)); [ "$BUILD_JOBS" -gt 0 ] || BUILD_JOBS=1
 export CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS"
 build() { nice -n 10 "$@"; }
 # Dependencies and Python are validated before interrupting an existing daemon.
 # Keep the restoration journal and lock inode intact for VR session recovery.
+step 'setting up the desktop app'
 if command -v systemctl >/dev/null; then systemctl --user stop kdictate.service || true; fi
 if [ -x "$APP/venv/bin/python" ] && [ -f "$APP/scripts/super_key_guard.py" ]; then
   "$APP/venv/bin/python" "$APP/scripts/super_key_guard.py" --stop || {
-    echo 'Could not restore the Super-key menu shortcut before updating. Existing application files were retained.' >&2
-    exit 1
+    stop_setup 'The desktop could not restore the original Super-key shortcut. Setup stopped before replacing the application files.'
   }
 fi
 if [ -x "$BIN/kdictate" ]; then "$BIN/kdictate" quit >/dev/null 2>&1 || true; fi
@@ -191,6 +241,7 @@ if [ "$FAMILY" = apt ]; then
     rm -rf -- "$LAYER_BUILD"
   fi
 fi
+step 'preparing speech recognition' ' (the first download can take several minutes)'
 GPU=cpu
 if command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev/null 2>&1; then GPU=nvidia; fi
 BACKEND=faster-whisper; DEVICE=cpu; COMPUTE=int8; CPP_BIN=''; CPP_MODEL=''
@@ -225,7 +276,6 @@ else
 fi
 "$APP/venv/bin/python" -m pip install --upgrade pip wheel setuptools
 CORE_REQUIREMENTS="$(mktemp)"
-trap 'rm -f -- "$CORE_REQUIREMENTS"' EXIT
 sed '/^faster-whisper/d' "$APP/requirements.txt" >"$CORE_REQUIREMENTS"
 "$APP/venv/bin/python" -m pip install -r "$CORE_REQUIREMENTS"
 if ! "$APP/venv/bin/python" -m pip install 'faster-whisper>=1.1.1,<2'; then
@@ -260,6 +310,7 @@ with os.fdopen(fd,'w') as f:
  f.write(''.join(f'{k}={v}\n' for k,v in data.items())); f.flush(); os.fsync(f.fileno())
 os.replace(tmp,path)
 PY
+step 'configuring desktop integration'
 # Seat-scoped access instead of changing permissions on every input device or
 # adding the user to a group with unrestricted access to all input hardware.
 sudo modprobe uinput
@@ -294,28 +345,36 @@ PY
 SHORTCUT_READY=0
 if "$APP/venv/bin/python" "$APP/scripts/register_desktop_shortcut.py" "$SHORTCUT_COMMAND"; then
   SHORTCUT_READY=1
-else
-  echo 'Shortcut setup needs attention; see the message above.'
 fi
+WAYVR_NOTE=''
 if command -v wayvr >/dev/null || command -v wayvrctl >/dev/null || [ -d "$CONFIG_DIR/wayvr" ]; then
-  bash "$APP/scripts/install_wayvr_integration.sh" || echo 'WayVR custom UI was not changed; review install.log.'
+  if bash "$APP/scripts/install_wayvr_integration.sh"; then
+    WAYVR_NOTE='If WayVR is open, restart it to load the dictation button.'
+  else
+    WAYVR_NOTE="WayVR button setup was incomplete. Details: $INSTALL_LOG"
+  fi
 fi
-"$BIN/verbatim-session"
+step 'starting Verbatim'
+# A background daemon must not keep the caller's terminal or output pipe open.
+"$BIN/verbatim-session" 3>&- 4>&-
 READY=0
 for attempt in {1..40}; do
   if "$BIN/kdictate" status >/dev/null 2>&1; then READY=1; break; fi
   sleep 0.5
 done
 if [ "$READY" != 1 ]; then
-  echo "Daemon startup failed. See $APP/kdictate.log and journalctl --user -u kdictate.service." >&2
-  exit 1
+  printf 'Service diagnostics: %s/kdictate.log and journalctl --user -u kdictate.service\n' "$APP"
+  stop_setup 'Verbatim did not start in this desktop session. Run setup again from your desktop terminal.'
 fi
 "$BIN/kdictate" doctor
-"$BIN/kdictate" warmup-verify
+step "loading the ${PROFILE^} dictation model"
+"$BIN/kdictate" warmup-verify || stop_setup "Verbatim could not load the ${PROFILE^} dictation model." "$?"
+say ''
+say "$completion"
 if [ "$SHORTCUT_READY" = 1 ]; then
-  printf '\nInstalled. Press Super+V in a text field, speak, then pause.\n'
+  say 'Press Super+V in a text field, speak, then pause.'
 else
-  printf '\nInstalled. Assign a free keyboard shortcut to: %s\n' "$SHORTCUT_COMMAND"
+  say 'In your keyboard settings, assign a free shortcut to this command:'
+  say "  $SHORTCUT_COMMAND"
 fi
-printf 'Theme defaults to Glass dark; Appearance offers four themes.\nRecovery command: kdictate last-transcript\n'
-printf 'Verbatim has been restarted with this update. No reboot or logout is required.\n'
+if [ -n "$WAYVR_NOTE" ]; then say "$WAYVR_NOTE"; fi
